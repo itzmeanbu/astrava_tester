@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Astrava test site</title>
+<style>
+  :root { --bg:#f4f6f8; --text:#16202a; --card:#ffffff; --muted:#5c6b78; --green:#0f9d58; --amber:#e8a200; --red:#d93025; --blue:#0d9488; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#10161c; --text:#e8eef3; --card:#1a232c; --muted:#93a4b3; } }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:20px; background:var(--bg); color:var(--text); font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+  .card { width:100%; max-width:460px; background:var(--card); border-radius:16px; padding:28px 24px; box-shadow:0 6px 24px rgba(0,0,0,.12); text-align:center; border-top:8px solid var(--muted); }
+  .card.active { border-top-color:var(--green); } .card.due { border-top-color:var(--amber); } .card.locked { border-top-color:var(--red); }
+  .icon { font-size:56px; line-height:1; margin-bottom:8px; }
+  h1 { margin:6px 0 8px; font-size:26px; }
+  p { margin:6px 0; color:var(--muted); }
+  .rows { margin:18px 0; text-align:left; border-top:1px solid rgba(128,128,128,.25); }
+  .row { display:flex; justify-content:space-between; gap:12px; padding:9px 0; border-bottom:1px solid rgba(128,128,128,.25); font-size:15px; }
+  .row span:first-child { color:var(--muted); }
+  button { width:100%; margin-top:12px; padding:14px; font-size:16px; font-weight:600; border:0; border-radius:10px; cursor:pointer; background:var(--blue); color:#fff; }
+  button.secondary { background:transparent; color:var(--text); border:1px solid rgba(128,128,128,.5); }
+  button:disabled { opacity:.55; cursor:default; }
+  .msg { margin-top:14px; font-size:14px; min-height:20px; }
+  .msg.bad { color:var(--red); } .msg.ok { color:var(--green); }
+  .badge { display:inline-block; margin-top:10px; padding:3px 10px; font-size:12px; border-radius:20px; background:rgba(128,128,128,.2); color:var(--muted); }
+</style>
+</head>
+<body>
+<div class="card" id="card">
+  <div class="icon" id="icon">⏳</div>
+  <h1 id="title">Checking...</h1>
+  <p id="sub">Asking the Astrava portal. If it was asleep this can take up to a minute.</p>
+  <div class="rows" id="rows" hidden>
+    <div class="row"><span>Plan</span><b id="plan">-</b></div>
+    <div class="row"><span>Next due date</span><b id="due">-</b></div>
+    <div class="row"><span>Last day of grace</span><b id="grace">-</b></div>
+    <div class="row"><span>Paid</span><b id="paid">-</b></div>
+  </div>
+  <button id="payBtn" hidden>Pay now</button>
+  <button id="checkBtn" class="secondary">Check again</button>
+  <div class="msg" id="msg"></div>
+  <span class="badge" id="mode" hidden></span>
+</div>
+
+<script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var busy = false;
+
+  function say(text, kind) { var m = $('msg'); m.textContent = text || ''; m.className = 'msg' + (kind ? ' ' + kind : ''); }
+
+  function show(state, data) {
+    var card = $('card');
+    card.className = 'card ' + state;
+    var look = {
+      active: ['✅', 'Site is OPEN', 'Everything works. This client is paid up.'],
+      due:    ['⚠️', 'Payment is due', 'The site still works, but please pay before the grace days end.'],
+      locked: ['🔒', 'Site is LOCKED', 'This service is paused until payment is made.']
+    }[state];
+    $('icon').textContent = look[0]; $('title').textContent = look[1]; $('sub').textContent = look[2];
+    $('rows').hidden = false;
+    $('plan').textContent = data.planName || '-';
+    $('due').textContent = data.nextDueDate || '-';
+    $('grace').textContent = data.graceUntil || '-';
+    $('paid').textContent = data.paid ? 'Yes' : 'No';
+    $('payBtn').hidden = state === 'active';
+  }
+
+  function problem(title, text) {
+    $('card').className = 'card';
+    $('icon').textContent = '❔'; $('title').textContent = title; $('sub').textContent = text;
+    $('rows').hidden = true; $('payBtn').hidden = true;
+  }
+
+  async function getStatus() {
+    var r = await fetch('/api/status', { cache: 'no-store' });
+    var data = await r.json().catch(function () { return {}; });
+    return { code: r.status, data: data };
+  }
+
+  async function check() {
+    if (busy) return;
+    busy = true; $('checkBtn').disabled = true; say('');
+    try {
+      var s = await getStatus();
+      if (s.code === 200 && s.data.state) show(s.data.state, s.data);
+      else if (s.code === 401) problem('Key not accepted', 'The app key is wrong or was revoked. Create a new key in the portal and update it in Vercel.');
+      else if (s.code === 404) problem('No plan yet', 'This client has no plan in the portal. Attach a plan to the client website first.');
+      else problem('Could not check', (s.data && s.data.error) || 'Something went wrong. Press Check again.');
+    } catch (e) { problem('Could not check', 'No connection. Press Check again.'); }
+    busy = false; $('checkBtn').disabled = false;
+  }
+
+  // After paying, only the portal's answer counts. Ask every few seconds until it says active.
+  async function waitForActive() {
+    say('Payment sent. Waiting for the portal to confirm...', 'ok');
+    for (var i = 0; i < 30; i++) {
+      await new Promise(function (r) { setTimeout(r, 4000); });
+      try {
+        var s = await getStatus();
+        if (s.code === 200 && s.data.state === 'active') { show('active', s.data); say('Payment confirmed. Site unlocked.', 'ok'); return; }
+      } catch (e) { /* keep trying */ }
+    }
+    say('Still confirming. If you paid, wait a minute and press Check again. (The Razorpay webhook may not be set up.)', 'bad');
+  }
+
+  async function pay() {
+    if (busy) return;
+    busy = true; $('payBtn').disabled = true; say('Starting payment...');
+    try {
+      var r = await fetch('/api/pay', { method: 'POST', cache: 'no-store' });
+      var o = await r.json().catch(function () { return {}; });
+      if (!r.ok) { say(o.error || 'Could not start the payment.', 'bad'); busy = false; $('payBtn').disabled = false; return; }
+      if (o.mode) { $('mode').hidden = false; $('mode').textContent = o.mode.toUpperCase() + ' MODE'; }
+      var options = {
+        key: o.keyId, order_id: o.orderId, amount: o.amountPaise, currency: o.currency || 'INR',
+        name: 'Astrava Technologies', description: o.description || 'Maintenance',
+        prefill: o.phone ? { contact: o.phone } : {},
+        theme: { color: '#0d9488' },
+        handler: function () { busy = false; waitForActive(); },
+        modal: { ondismiss: function () { busy = false; $('payBtn').disabled = false; say('Payment window closed.'); } }
+      };
+      var rz = new Razorpay(options);
+      rz.on('payment.failed', function () { busy = false; $('payBtn').disabled = false; say('Payment failed. You can try again.', 'bad'); });
+      say('');
+      rz.open();
+    } catch (e) { say('Could not start the payment. Try again.', 'bad'); busy = false; $('payBtn').disabled = false; }
+  }
+
+  $('checkBtn').addEventListener('click', check);
+  $('payBtn').addEventListener('click', pay);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) check(); });
+  check();
+})();
+</script>
+</body>
+</html>
